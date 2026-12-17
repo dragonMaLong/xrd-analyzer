@@ -1,16 +1,16 @@
 {
-  "version": "2.1.0",
-  "name": "XRD-Analyzer v2.1.0",
+  "version": "2.1.1",
+  "name": "XRD-Analyzer v2.1.1",
   "asset_name": "XRD-Analyzer.exe",
-  "github_release_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/tag/v2.1.0",
-  "github_download_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/download/v2.1.0/XRD-Analyzer.exe",
-  "gitee_release_url": "https://gitee.com/dragonMalong/xrd-analyzer/releases/tag/v2.1.0",
+  "github_release_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/tag/v2.1.1",
+  "github_download_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe",
+  "gitee_release_url": "https://gitee.com/dragonMalong/xrd-analyzer/releases/tag/v2.1.1",
   "gitee_download_parts": [
-    "https://gitee.com/dragonMalong/xrd-analyzer/releases/download/v2.1.0/XRD-Analyzer.exe.part1",
-    "https://gitee.com/dragonMalong/xrd-analyzer/releases/download/v2.1.0/XRD-Analyzer.exe.part2"
+    "https://gitee.com/dragonMalong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe.part1",
+    "https://gitee.com/dragonMalong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe.part2"
   ],
-  "download_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/download/v2.1.0/XRD-Analyzer.exe",
-  "sha256": "544e810887655cf09ee454034780577068f4075df55eb78af764544a92a40951",
-  "published_at": "2026-09-07",
-  "release_notes": "V2.1.0: adds compact single-sample .xrdproj project saving and loading with progress feedback; introduces Rfit history, bidirectional peak-size highlighting, valley-based size segmentation, independent Total-distribution inclusion controls, interactive peak placement and baseline editing, and improved result-table copying and project metadata."
+  "download_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe",
+  "sha256": "c3fc6bb6e3899bab6aca32a2c311d3acdcd226dd7318cd1c2b45c2d736730684",
+  "published_at": "2026-12-17",
+  "release_notes": "解决了若干bug"
 }

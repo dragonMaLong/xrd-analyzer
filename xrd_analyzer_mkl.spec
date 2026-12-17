@@ -7,7 +7,9 @@ PROJECT_DIR = Path(SPECPATH)
 APP_NAME = "XRD-Analyzer"
 
 datas = []
-for asset_name in ("logo.ico",):
+# Statistics endpoint (no secret); git-ignored, copied from telemetry_config.example.json.
+# Without it the packaged program neither records nor sends usage statistics.
+for asset_name in ("logo.ico", "telemetry_config.json"):
     asset_path = PROJECT_DIR / asset_name
     if asset_path.exists():
         target = "." if asset_path.parent == PROJECT_DIR else str(asset_path.parent.relative_to(PROJECT_DIR))

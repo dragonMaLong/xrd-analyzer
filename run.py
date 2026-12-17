@@ -19,12 +19,13 @@ os.environ.setdefault("MKL_THREADING_LAYER", "INTEL")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 def _self_test() -> None:
-    """Import numerical stack and compile Numba kernels for packaging checks."""
+    """Check the bundled numerical stack and initialize the application UI."""
     import numpy as np
     from scipy.optimize import nnls
     from PyQt5.QtWidgets import QApplication
     import pyqtgraph as pg
     from xrd_analyzer.core.peak_functions import precompile_numba_functions
+    from xrd_analyzer.ui.app_window import XRDApp
 
     precompile_numba_functions()
     a = np.eye(2)
@@ -34,6 +35,8 @@ def _self_test() -> None:
     plot = pg.PlotWidget()
     plot.plot([0, 1], [0, 1])
     plot.close()
+    window = XRDApp()
+    window.close()
 
 if __name__ == "__main__":
     mp.freeze_support()

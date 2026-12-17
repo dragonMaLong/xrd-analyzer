@@ -39,6 +39,9 @@ class UpdateInfo:
     source_url: str = ""
     sha256: str = ""
     download_parts: tuple[str, ...] = ()
+    # Other places that serve the same installer (the other mirror), tried in order
+    # when the first source fails.  The SHA256 check applies whichever one is used.
+    fallback_download_urls: tuple[str, ...] = ()
 
 
 class UpdateCheckError(RuntimeError):
@@ -143,6 +146,13 @@ def _info_from_manifest(payload: dict[str, Any], current_version: str, source_ur
     asset_name = str(payload.get("asset_name") or "").strip()
     if not asset_name and download_url:
         asset_name = download_url.rstrip("/").rsplit("/", 1)[-1]
+    mirrors = (
+        str(payload.get(key) or "").strip()
+        for key in ("gitee_download_url", "github_download_url", "download_url", "browser_download_url")
+    )
+    fallback_download_urls = (
+        tuple(dict.fromkeys(url for url in mirrors if url and url != download_url)) if download_url else ()
+    )
 
     return UpdateInfo(
         current_version=_clean_version(current_version),
@@ -158,6 +168,7 @@ def _info_from_manifest(payload: dict[str, Any], current_version: str, source_ur
         source_url=source_url,
         sha256=str(payload.get("sha256") or payload.get("checksum") or "").strip(),
         download_parts=download_parts,
+        fallback_download_urls=fallback_download_urls,
     )
 
 

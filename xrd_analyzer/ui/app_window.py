@@ -9,6 +9,7 @@ import csv
 import os
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -58,11 +59,12 @@ from ..updater import UpdateDownloadError, download_update, launch_update_and_ex
 from ..utils import resource_path
 from ..version import __version__
 from .control_panel_mixin import ControlPanelMixin, SAMPLE_STATUS_PROGRESS_ROLE
-from .import_dialog import XRDFileImportDialog
+from .import_dialog import XRDFileImportDialog, reveal_file
 from .l_curve_mixin import LCurveMixin
 from .plot_panel_mixin import PlotPanelMixin
 from .qt_controls import FileDialogAdapter as filedialog
 from .qt_controls import MessageBoxAdapter as messagebox
+from .telemetry_ui import TelemetryUiMixin
 
 
 DEFAULT_ANGLE_MIN = 60.0
@@ -163,26 +165,30 @@ class UpdateCheckWorker(QObject):
 
 class UpdateDownloadWorker(QObject):
     progress = pyqtSignal(int, int)
-    finished = pyqtSignal(object, str)
-    failed = pyqtSignal(str)
+    # The last argument is this download's cancel event, so that a result arriving
+    # after the user cancelled (or after a newer download started) can be told apart.
+    finished = pyqtSignal(object, str, object)
+    failed = pyqtSignal(str, object)
 
-    def __init__(self, info: UpdateInfo) -> None:
+    def __init__(self, info: UpdateInfo, cancel_event: threading.Event | None = None) -> None:
         super().__init__()
         self.info = info
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
 
     def run(self) -> None:
         try:
             path = download_update(
                 self.info,
                 progress_callback=lambda downloaded, total: self.progress.emit(downloaded, total),
+                cancel_event=self.cancel_event,
             )
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc), self.cancel_event)
             return
-        self.finished.emit(self.info, str(path))
+        self.finished.emit(self.info, str(path), self.cancel_event)
 
 
-class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
+class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin, TelemetryUiMixin):
     """XRD 多峰拟合分析工具主窗口。"""
 
     def _stop_process_pool(self, executor, futures=()):
@@ -268,6 +274,10 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         self._update_worker: UpdateCheckWorker | None = None
         self._update_download_thread: QThread | None = None
         self._update_download_worker: UpdateDownloadWorker | None = None
+        self._update_download_cancel: threading.Event | None = None
+        # Every download thread that has not finished yet, including cancelled ones
+        # that are still letting go of their connection.
+        self._update_download_threads: list[tuple[QThread, threading.Event]] = []
         self._update_progress_dialog: QProgressDialog | None = None
         self._available_update_info = None
         self._suspend_project_dirty = False
@@ -318,6 +328,7 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
 
         self._setup_ui()
         self._update_window_title()
+        self._init_telemetry()
         QTimer.singleShot(AUTO_UPDATE_CHECK_DELAY_MS, self._auto_check_for_updates)
 
     def _setup_ui(self):
@@ -379,7 +390,9 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         if 0 <= self.active_sample_index < len(self.samples):
             sample = self.samples[self.active_sample_index]
             dirty = " *" if sample.project_dirty else ""
-            title += f" — {sample.name}{dirty}"
+            if sample.name:
+                title += f" — {sample.name}"
+            title += dirty
         self.setWindowTitle(title)
 
     def _mark_project_dirty(self, sample: XRDSample | None = None) -> None:
@@ -1241,6 +1254,8 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
             sample = None
             incompatible_algorithm = False
             error = None
+            failure = None
+            started = time.perf_counter()
             progress = lambda value, stage: self.ui(
                 self._update_project_io_progress,
                 job_token,
@@ -1265,6 +1280,15 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
                         )
             except Exception as exc:
                 error = str(exc)
+                failure = exc
+            self.ui(
+                self._record_import_telemetry,
+                resolved_path,
+                is_project,
+                sample,
+                failure,
+                time.perf_counter() - started,
+            )
             self.ui(
                 self._finish_file_load,
                 key,
@@ -1305,8 +1329,9 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         if error or sample is None:
             self.refresh_sample_table()
             self._finish_project_io_progress("文件读取失败", success=False)
-            QMessageBox.warning(self, "读取文件失败", error or "文件中没有有效数据")
             self.statusBar().showMessage(f"文件读取失败：{Path(path).name}", 5000)
+            # One dialog for every file of this import that was not loaded.
+            self._queue_import_failure(path, error or "文件中没有有效数据", bool(self._file_load_jobs))
             return
 
         if any(key in self._sample_import_keys(item) for item in self.samples):
@@ -1363,6 +1388,11 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
                     save_as=True, sample_index=index
                 )
             )
+            sample = self.samples[row]
+            path = sample.project_path or sample.path
+            reveal_action = menu.addAction("在文件夹中显示")
+            reveal_action.setEnabled(bool(path))
+            reveal_action.triggered.connect(lambda _checked=False, target=path: reveal_file(target, self))
         return menu
 
     def _show_sample_context_menu(self, pos) -> None:
@@ -1476,9 +1506,37 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
             8000,
         )
         if not manual:
+            self._show_startup_update_prompt(info)
             return
 
         self._show_update_available_dialog(info)
+
+    def _show_startup_update_prompt(self, info: UpdateInfo) -> None:
+        """Ask when the automatic check finds an update, once per new version.
+
+        "稍后" and the title-bar × both just close it: the cloud icon stays for
+        whenever the user wants to update, and the same version is not offered
+        again at later starts (a newer one is).
+        """
+        if not self.isVisible():
+            return
+        settings = getattr(self, "settings", None)
+        if settings is not None and str(settings.value("update_prompt_declined_version", "") or "") == info.latest_version:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("软件更新")
+        box.setText("发现新版本！")
+        box.setInformativeText(f"当前版本 v{info.current_version}\n最新版本 v{info.latest_version}")
+        upgrade_button = box.addButton("升级", QMessageBox.AcceptRole)
+        later_button = box.addButton("稍后", QMessageBox.RejectRole)
+        box.setDefaultButton(upgrade_button)
+        box.setEscapeButton(later_button)
+        box.exec_()
+        if box.clickedButton() == upgrade_button:
+            self._download_and_install_update(info)
+        elif settings is not None:
+            settings.setValue("update_prompt_declined_version", info.latest_version)
 
     def _show_pending_update_dialog(self) -> None:
         info = self._available_update_info
@@ -1548,7 +1606,7 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         if self._update_download_thread is not None:
             self.statusBar().showMessage("正在下载软件更新...", 3000)
             return
-        if not info.download_url:
+        if not info.download_url and not getattr(info, "download_parts", ()):
             self._open_update_page(info)
             return
 
@@ -1558,21 +1616,24 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
             update_button.setEnabled(False)
         self._set_update_available_indicator(info, enabled=False)
 
+        cancel_event = threading.Event()
         thread = QThread(self)
-        worker = UpdateDownloadWorker(info)
+        worker = UpdateDownloadWorker(info, cancel_event)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_update_download_progress)
-        worker.finished.connect(self._on_update_download_finished)
-        worker.failed.connect(self._on_update_download_failed)
+        worker.finished.connect(self._on_update_download_job_finished)
+        worker.failed.connect(self._on_update_download_job_failed)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
         worker.failed.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._clear_update_download_worker)
+        thread.finished.connect(lambda thread=thread: self._clear_update_download_worker(thread))
         self._update_download_thread = thread
         self._update_download_worker = worker
+        self._update_download_cancel = cancel_event
+        self._update_download_threads.append((thread, cancel_event))
         thread.start()
 
     def _show_update_progress(self, info: UpdateInfo) -> None:
@@ -1584,6 +1645,11 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         dialog.setMinimumDuration(0)
         dialog.setValue(0)
         dialog.setCancelButton(None)
+        # Closing the window (title-bar × or Esc) cancels the update.  Without this the
+        # window only hid itself, the next progress report brought it straight back and
+        # the update was installed anyway.
+        dialog.canceled.connect(self._cancel_update_download)
+        dialog.rejected.connect(self._cancel_update_download)
         dialog.setStyleSheet(
             """
             QProgressBar {
@@ -1601,6 +1667,49 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         self._update_progress_dialog = dialog
         dialog.show()
 
+    def _close_update_progress_dialog(self) -> None:
+        """Close the progress window from code, which is not the user cancelling."""
+        dialog = self._update_progress_dialog
+        self._update_progress_dialog = None
+        if dialog is None:
+            return
+        dialog.blockSignals(True)
+        dialog.close()
+        dialog.deleteLater()
+
+    def _restore_update_controls(self) -> None:
+        update_button = getattr(self, "update_button", None)
+        if update_button is not None:
+            update_button.setEnabled(True)
+        if self._available_update_info is not None:
+            self._set_update_available_indicator(self._available_update_info, enabled=True)
+
+    def _cancel_update_download(self) -> None:
+        """The user closed the progress window: stop the update and give the window back.
+
+        The same update stays on offer behind the cloud icon.  Nothing is reported as an
+        error, because nothing went wrong.
+        """
+        cancel_event = self._update_download_cancel
+        if cancel_event is None or cancel_event.is_set():
+            return
+        cancel_event.set()
+        self._update_download_cancel = None
+        worker = self._update_download_worker
+        if worker is not None:
+            try:
+                worker.progress.disconnect(self._on_update_download_progress)
+            except (TypeError, RuntimeError):
+                pass
+        # The worker stops at its next read, or when a stalled connection times out.
+        # Let go of it now so that a new download can be started straight away; it
+        # removes its own partial file when it ends.
+        self._update_download_thread = None
+        self._update_download_worker = None
+        self._close_update_progress_dialog()
+        self._restore_update_controls()
+        self.statusBar().showMessage("已取消下载更新。", 5000)
+
     def _on_update_download_progress(self, downloaded: int, total: int) -> None:
         dialog = self._update_progress_dialog
         if dialog is None:
@@ -1609,12 +1718,24 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
             dialog.setRange(0, 100)
             value = max(0, min(100, int(downloaded * 100 / total)))
             dialog.setValue(value)
+            if self._update_progress_dialog is not dialog:
+                return  # closed by the user while setValue() was handling events
             dialog.setLabelText(
                 f"正在下载软件更新... {downloaded / 1024 / 1024:.1f} / {total / 1024 / 1024:.1f} MB"
             )
         else:
             dialog.setRange(0, 0)
             dialog.setLabelText(f"正在下载软件更新... {downloaded / 1024 / 1024:.1f} MB")
+
+    def _on_update_download_job_finished(self, info: UpdateInfo, path: str, cancel_event: threading.Event) -> None:
+        if cancel_event.is_set():
+            return  # cancelled just as the last bytes arrived; the verified file is kept for next time
+        self._on_update_download_finished(info, path)
+
+    def _on_update_download_job_failed(self, message: str, cancel_event: threading.Event) -> None:
+        if cancel_event.is_set():
+            return
+        self._on_update_download_failed(message)
 
     def _on_update_download_finished(self, info: UpdateInfo, path: str) -> None:
         dialog = self._update_progress_dialog
@@ -1626,41 +1747,35 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
             f"已下载 v{info.latest_version}，正在安装更新，请稍后重新打开软件。",
             3000,
         )
-        QTimer.singleShot(800, lambda: self._launch_downloaded_update(path))
+        cancel_event = self._update_download_cancel
+        QTimer.singleShot(800, lambda: self._launch_downloaded_update(path, cancel_event))
 
     def _on_update_download_failed(self, message: str) -> None:
-        dialog = self._update_progress_dialog
-        if dialog is not None:
-            dialog.close()
-            self._update_progress_dialog = None
-        update_button = getattr(self, "update_button", None)
-        if update_button is not None:
-            update_button.setEnabled(True)
-        if self._available_update_info is not None:
-            self._set_update_available_indicator(self._available_update_info, enabled=True)
+        self._update_download_cancel = None
+        self._close_update_progress_dialog()
+        self._restore_update_controls()
         QMessageBox.warning(self, "软件更新失败", message)
 
-    def _clear_update_download_worker(self) -> None:
-        self._update_download_thread = None
-        self._update_download_worker = None
+    def _clear_update_download_worker(self, thread: QThread | None = None) -> None:
+        self._update_download_threads = [
+            item for item in self._update_download_threads if item[0] is not thread
+        ]
+        if thread is None or self._update_download_thread is thread:
+            self._update_download_thread = None
+            self._update_download_worker = None
 
-    def _launch_downloaded_update(self, path: str) -> None:
+    def _launch_downloaded_update(self, path: str, cancel_event: threading.Event | None = None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            return  # the progress window was closed in the pause before installing
+        self._update_download_cancel = None
         try:
             launch_update_and_exit(Path(path))
         except UpdateDownloadError as exc:
-            if self._update_progress_dialog is not None:
-                self._update_progress_dialog.close()
-                self._update_progress_dialog = None
+            self._close_update_progress_dialog()
             QMessageBox.warning(self, "软件更新失败", str(exc))
-            update_button = getattr(self, "update_button", None)
-            if update_button is not None:
-                update_button.setEnabled(True)
-            if self._available_update_info is not None:
-                self._set_update_available_indicator(self._available_update_info, enabled=True)
+            self._restore_update_controls()
             return
-        if self._update_progress_dialog is not None:
-            self._update_progress_dialog.close()
-            self._update_progress_dialog = None
+        self._close_update_progress_dialog()
         killer = threading.Timer(5.0, lambda: os._exit(0))
         killer.daemon = True
         killer.start()
@@ -1997,6 +2112,9 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
 
     def _default_analysis_state_for_current_data(self) -> dict[str, float]:
         low, high = self._data_angle_bounds()
+        if self.current_metadata.get("format") == "Bruker_RAW_v3":
+            # RAW1.01 range headers already describe the measured 2θ interval.
+            return {"angle_min": round(low, 2), "angle_max": round(high, 2)}
         span = high - low
         if span > 20.0:
             angle_min = low + 10.0
@@ -3002,6 +3120,7 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         if not file_path:
             return
 
+        export_started = time.monotonic()
         try:
             active_indices = getattr(self, "result_active_peak_indices", self.active_peak_indices)
             with open(file_path, "w", newline="", encoding="utf-8-sig") as f:
@@ -3132,9 +3251,11 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
                         row.append(col[r] if r < n_left else "")
                     writer.writerow(row)
 
+            self._record_export_telemetry(file_path, export_started)
             messagebox.showinfo("成功", "结果已成功保存！")
 
         except Exception as exc:
+            self._record_export_telemetry(file_path, export_started, exc)
             messagebox.showwarning("保存失败", f"保存文件时出错: {exc}")
 
     def _confirm_close_with_unsaved_samples(self) -> bool:
@@ -3183,14 +3304,19 @@ class XRDApp(QMainWindow, ControlPanelMixin, PlotPanelMixin, LCurveMixin):
         if self._update_thread is not None and self._update_thread.isRunning():
             self._update_thread.quit()
             self._update_thread.wait(5500)
-        if self._update_download_thread is not None and self._update_download_thread.isRunning():
-            self._update_download_thread.quit()
-            if not self._update_download_thread.wait(2500):
-                self._update_download_thread.terminate()
-                self._update_download_thread.wait(1200)
-        if self._update_progress_dialog is not None:
-            self._update_progress_dialog.close()
-            self._update_progress_dialog = None
+        for download_thread, cancel_event in list(self._update_download_threads):
+            cancel_event.set()
+            try:
+                if download_thread.isRunning():
+                    download_thread.quit()
+                    if not download_thread.wait(2500):
+                        download_thread.terminate()
+                        download_thread.wait(1200)
+            except RuntimeError:
+                pass  # the thread object was already deleted
+        self._update_download_cancel = None
+        self._close_update_progress_dialog()
+        self._close_telemetry()
         self._close_prepared_project_snapshots()
         self._project_io_executor.shutdown(wait=False, cancel_futures=True)
         event.accept()

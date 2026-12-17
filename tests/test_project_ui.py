@@ -53,6 +53,42 @@ def _wait_for_project_io(window: XRDApp, timeout: float = 5.0):
     assert not window._prepared_project_snapshot_jobs
 
 
+def test_peak_placement_guides_are_hidden_on_startup():
+    _app()
+    window = XRDApp()
+
+    assert len(window._peak_placement_guides) == 2
+    assert all(
+        not guide.isVisible()
+        for guide in window._peak_placement_guides.values()
+    )
+
+    window.close()
+
+
+def test_fit_quality_history_native_tooltip_shows_only_residual_value():
+    _app()
+    window = XRDApp()
+    window.show()
+    window.fit_quality_history = [
+        {"iteration": 1, "rfit_percent": 1.23456, "mode": "fast"},
+        {"iteration": 2, "rfit_percent": 0.98765, "mode": "fine"},
+    ]
+    window.current_rfit_percent = 0.98765
+    window._update_fit_quality_display()
+    window.fit_quality_button.click()
+    QApplication.processEvents()
+    assert window.fit_quality_history_frame.isVisible()
+    point_items = window._fit_quality_history_point_items
+
+    assert len(point_items) == 2
+    assert all(item.opts["hoverable"] for item in point_items)
+    assert point_items[0].opts["tip"](1.0, 1.23456, None) == "1.2346%"
+    assert point_items[1].opts["tip"](2.0, 0.98765, None) == "0.9877%"
+
+    window.close()
+
+
 def test_sample_table_file_column_uses_disk_filename(tmp_path):
     _app()
     source = tmp_path / "真实文件名.txt"
@@ -486,8 +522,6 @@ def test_project_row_appears_immediately_with_radial_load_progress(tmp_path, mon
 
     source_window = XRDApp()
     sample = source_window._load_sample_from_path(source)
-    sample.status = "complete"
-    sample.results = {"current_rfit_percent": None}
     save_project(project, [source_window._sample_to_project_record(sample)])
     sample.project_dirty = False
     source_window.close()
@@ -600,6 +634,7 @@ def test_sample_context_menu_and_multi_row_delete(tmp_path):
         "删除",
         "保存工程",
         "另存为工程",
+        "在文件夹中显示",
     ]
     multi_menu = window._build_sample_context_menu([0, 2])
     assert [action.text() for action in multi_menu.actions() if not action.isSeparator()] == ["删除"]

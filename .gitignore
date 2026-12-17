@@ -11,6 +11,9 @@ dist/
 .vscode/
 .pytest_cache/
 
+# Local statistics endpoint (copy telemetry_config.example.json); never a source file.
+telemetry_config.json
+
 ui_*smoke*.png
 ui_*layout*.png
 ui_*update*.png

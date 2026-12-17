@@ -732,6 +732,11 @@ class ControlPanelMixin:
         peak_actions = QtWidgets.QHBoxLayout()
         peak_actions.setContentsMargins(0, 0, 0, 0)
         peak_actions.setSpacing(4)
+        apply_peaks_button = QtWidgets.QPushButton("应用全部", peak_group)
+        apply_peaks_button.setToolTip("将分析区间、峰的数量、峰位和勾选状态应用到全部样品")
+        apply_peaks_button.setFixedHeight(22)
+        apply_peaks_button.clicked.connect(self._apply_analysis_range_to_all_samples)
+        peak_actions.addWidget(apply_peaks_button)
         peak_actions.addStretch(1)
         self.peaks_detail_button = QtWidgets.QPushButton("详情", peak_group)
         self.peaks_detail_button.setCheckable(True)
@@ -770,6 +775,7 @@ class ControlPanelMixin:
             }
             """
         )
+        apply_peaks_button.setStyleSheet(peak_button_style)
         self.peaks_detail_button.setStyleSheet(peak_button_style)
         self.add_peak_button.setStyleSheet(peak_button_style)
         peak_actions.addWidget(self.peaks_detail_button)
@@ -1401,17 +1407,22 @@ class ControlPanelMixin:
             return
         angle_min, angle_max = self._normalize_angle_range()
         state = {"angle_min": float(angle_min), "angle_max": float(angle_max)}
-        changed = False
+        peaks = self._current_peak_states()
+        calculation_peaks = self._calculation_peak_states(peaks)
         for sample in samples:
-            if sample.analysis_state != state:
-                sample.analysis_state = dict(state)
+            range_changed = sample.analysis_state != state
+            if not range_changed and sample.peak_states == peaks:
+                continue
+            if range_changed or self._calculation_peak_states(sample.peak_states) != calculation_peaks:
                 sample.result_is_current = False
-                changed = True
-        if changed and hasattr(self, "_mark_project_dirty"):
-            self._mark_project_dirty()
-        self._save_current_analysis_state()
+            sample.analysis_state = dict(state)
+            sample.peak_states = [dict(peak) for peak in peaks]
+            self._mark_project_dirty(sample)
+            self._update_sample_status_cell(sample.sample_id)
+        selected_count = sum(peak["checked"] for peak in peaks)
         self.statusBar().showMessage(
-            f"已将分析区间 {angle_min:.2f} - {angle_max:.2f} 应用到全部样品",
+            f"已应用到 {len(samples)} 个样品：{angle_min:.2f}°–{angle_max:.2f}°，"
+            f"共 {len(peaks)} 个峰，勾选 {selected_count} 个",
             4000,
         )
 
@@ -1475,6 +1486,8 @@ class ControlPanelMixin:
                 )
             )
             if can_reuse_controls:
+                # Apply the target scan's bounds before assigning its centers.
+                self._refresh_peak_slider_bounds()
                 for i, state in enumerate(states):
                     color = self._set_peak_color_value(
                         i,

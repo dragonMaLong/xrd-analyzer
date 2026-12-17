@@ -6,7 +6,7 @@ XRD 数据文件统一读取接口。
 支持格式
 --------
   TXT  : 两列文本格式（第一行样品名称，后续为 2θ 与强度）
-  RAW  : Bruker DIFFRAC 二进制格式（v3 RAW1.01 / v4 RAW4.00）
+  RAW  : Bruker DIFFRAC 二进制格式（v1 / v3 RAW1.01 / v4 RAW4.00）
   RAW  : Rigaku ASCII 格式（.raw，以 "*" 开头的注释行）
 
 公开接口
@@ -92,19 +92,30 @@ def load_file(file_path: str) -> tuple:
 #   [0:4]    magic = b"FI\x00\x00"
 #   [104:128] char24 — 任务/样品名称（ASCII，可能为空）
 #   [228:260] char32 — 仪器型号（ASCII）
-#   [2958:2962] float32 LE — θ 起始角（度）；×2 得到 2θ 起始角
+#   [2958:2962] float32 LE — 扫描速度（°/min）。注意：不是起始角！
+#   [2962:2966] float32 LE — 2θ 起始角（度）
+#   [2966:2970] float32 LE — 2θ 终止角（度）
 #   [2970:2974] float32 LE — 2θ 步长（度）
-#   [9162:]  float32 × n — 强度数据
+#   [3154:3158] uint32  LE — 数据点数 n
+#   [3158:]  float32 × n — 强度数据（连续存放，直到文件末尾）
 #
-#   n_steps = (file_size - 9162) / 4
-#   2θ_start = 2 × θ_start
-#   2θ_array = 2θ_start + [0, 1, ..., n-1] × step
+#   n = (end - start) / step + 1，且 3158 + 4n = file_size
+#   2θ_array = start + [0, 1, ..., n-1] × step
+#
+# 以上布局经 119 个实测文件（DteX250(H) / D/teX Ultra / DteX100）与
+# Jade 导出的 TXT 逐点比对确认。旧版曾把 [2958] 当作 θ 起始角、把数据拆成
+# [3158:9162] + [9162:] 两段并按探测器型号猜测起始角，速度与起始角恰好
+# 成比例时才正确（如 20°/min + 10° 起始会被读成 41°），现仅作为兜底保留。
 #
 # ===========================================================================
 
-_RIGAKU_HDR           = 9162
-_RIGAKU_THETA_START   = 2958   # float32: theta start (°), × 2 = 2theta
+_RIGAKU_HDR           = 9162   # 旧版假定的数据起点（仅兜底路径使用）
+_RIGAKU_THETA_START   = 2958   # float32: 扫描速度 (°/min)；旧版误作 θ 起始角
+_RIGAKU_START         = 2962   # float32: 2theta start (°)
+_RIGAKU_END           = 2966   # float32: 2theta end (°)
 _RIGAKU_STEP          = 2970   # float32: 2theta step (°)
+_RIGAKU_NPTS          = 3154   # uint32 : 数据点数
+_RIGAKU_DATA          = 3158   # float32 × n: 强度数据
 _RIGAKU_SAMPLE_NAME   = 104    # char24: job / sample name
 _RIGAKU_INSTRUMENT    = 228    # char32: instrument model
 
@@ -133,6 +144,29 @@ def load_rigaku_ultima(file_path: str) -> tuple:
     two_theta_start = theta_start * 2.0
     two_theta_end   = round(two_theta_start + (n_steps - 1) * step, 4)
 
+    # ── 标准布局：起始角/终止角/步长/点数直接取自文件头 ─────────────────
+    hdr_layout = False
+    scan_speed = None
+    try:
+        h_start = struct.unpack_from("<f", raw, _RIGAKU_START)[0]
+        h_end   = struct.unpack_from("<f", raw, _RIGAKU_END)[0]
+        h_n     = struct.unpack_from("<I", raw, _RIGAKU_NPTS)[0]
+        if (
+            _valid(h_start, step, h_n)
+            and h_n >= 2
+            and _RIGAKU_DATA + 4 * h_n <= total
+            and abs(h_start + (h_n - 1) * step - h_end) <= 1.5 * step
+        ):
+            hdr_layout      = True
+            step            = round(float(step), 6)      # 消除 float32 尾差
+            n_steps         = int(h_n)
+            two_theta_start = round(float(h_start), 4)
+            two_theta_end   = round(two_theta_start + (n_steps - 1) * step, 4)
+            if 0.0 < theta_start <= 200.0:
+                scan_speed = round(float(theta_start), 4)
+    except struct.error:
+        pass
+
     if not (0.0 <= two_theta_start <= 170.0 and 1e-5 < step <= 5.0):
         raise ValueError(
             f"扫描参数异常（2θ_start={two_theta_start:.3f}°, step={step:.5f}°），"
@@ -147,7 +181,9 @@ def load_rigaku_ultima(file_path: str) -> tuple:
         return s or None
 
     # ── 样品与文件信息 ────────────────────────────────────────────────────
-    sample_name  = _rsc(104, 24) or _stem(file_path)  # 任务/样品名
+    # 该旧式 Rigaku 二进制字段没有公开格式说明，只作为候选名称读取；
+    # 字段为空时保持样品名为空，不用文件名冒充样品名。
+    sample_name = _rsc(104, 24) or ""
     cond_file    = _rsc(204, 24)                        # 测量条件文件 (*.mcd)
 
     # ── 测量日期（off=36, Unix timestamp uint32）────────────────────────
@@ -204,7 +240,7 @@ def load_rigaku_ultima(file_path: str) -> tuple:
     det_str = (detector or "").upper().replace(" ", "").replace("/", "")
     ax_str  = (scan_axis or "")
 
-    if "DTEX" in det_str:
+    if not hdr_layout and "DTEX" in det_str:
         try:
             n_total_cand = struct.unpack_from("<I", raw, 3154)[0]
             n_extra = n_total_cand - n_steps
@@ -232,8 +268,10 @@ def load_rigaku_ultima(file_path: str) -> tuple:
         except Exception:
             pass
 
-    # ── 强度数据（标准路径）─────────────────────────────────────────────
-    if not psd_frame_detected:
+    # ── 强度数据 ─────────────────────────────────────────────────────────
+    if hdr_layout:
+        counts = list(struct.unpack_from(f"<{n_steps}f", raw, _RIGAKU_DATA))
+    elif not psd_frame_detected:
         counts = list(struct.unpack_from(f"<{n_steps}f", raw, _RIGAKU_HDR))
 
     meta = {
@@ -265,7 +303,8 @@ def load_rigaku_ultima(file_path: str) -> tuple:
         "detector":          detector,
         "scan_axis":         scan_axis,
         "instrument_id":     None,
-        "psd_frame":         psd_frame_detected,   # True = DteX两段拼接格式
+        "psd_frame":         psd_frame_detected,   # True = 兜底路径的两段拼接
+        "scan_speed":        scan_speed,           # °/min
     }
     return (
         np.array([two_theta_start + i * step for i in range(n_steps)], dtype=float),
@@ -280,22 +319,23 @@ def load_rigaku_ultima(file_path: str) -> tuple:
 # ===========================================================================
 #
 # 这是最古老的 Bruker 二进制格式，见于早期 D5000、D8 等仪器。
-# 头部仅 156 字节，结构最为简单：
+# 单个扫描段的头部为 156 字节（含开头的 ``RAW `` 标志）：
 #
 #   [0:4]   magic = b"RAW "  (注意末尾是空格，不是"RAW1.01")
-#   [4:8]   uint32 LE: n_steps（数据点总数）
-#   [8:12]  float32 LE: 仪器最大角度上限（如96°），不是实际终止角！
+#   [4:8]   uint32 LE: n_steps
+#   [8:12]  float32 LE: 每步计数时间
 #   [12:16] float32 LE: step_size（步长，°）
 #   [24:28] float32 LE: 2θ 起始角（实测确认）
-#   [28:32] float32 LE: θ  起始角（= off[24] / 2）
-#   [40:44] char[4]:   仪器序列号（ASCII，非样品名）
+#   [28:32] float32 LE: θ 起始角
+#   [32:36] float32 LE: χ 起始角
+#   [36:40] float32 LE: φ 起始角
+#   [40:72] char[32]:  样品名
 #   [72:76] float32 LE: λKα1（Å）
 #   [76:80] float32 LE: λKα2（Å）
+#   [152:156] uint32 LE: 是否还有下一个扫描段
 #   [156:]  float32 × n_steps: 强度数据
 #
-# 2θ 起始角从 off[24] 读取；终止角推算为 start + (n-1)*step。
-# off[8] 是仪器硬件上限（如96°），不代表实际扫描终止角，应忽略。
-# 样品名未存储于文件内，使用文件名代替。
+# 字段布局以 xylib 为主，并与其引用的 DIFFRAC 格式资料保持一致。
 # ===========================================================================
 
 _V1_FILE_HDR = 156
@@ -312,49 +352,73 @@ def load_bruker_raw_v1(file_path: str) -> tuple:
     if total < _V1_FILE_HDR + 4:
         raise ValueError("文件过小，无法解析（可能已损坏）")
 
-    # ── 核心参数 ────────────────────────────────────────────────────────
-    n_steps  = struct.unpack_from("<I", raw, 4)[0]
-    end_2th  = struct.unpack_from("<f", raw, 8)[0]
-    step     = struct.unpack_from("<f", raw, 12)[0]
-    ka1_A    = struct.unpack_from("<f", raw, 72)[0]   # Å
-    ka2_A    = struct.unpack_from("<f", raw, 76)[0]
+    offset = 0
+    range_index = 0
+    all_x, all_y, ranges_meta = [], [], []
+    embedded_name = ""
+    lam1 = lam2 = None
 
-    # 仪器 ID（序列号，4 位 ASCII）
-    instrument_id = _read_str(raw, 40, 4)
+    while offset < total:
+        # 第一段以及一部分多段文件会重复 ``RAW `` 标志；早期文件的
+        # 后续段可能直接从 n_steps 开始。两种形式均见于 xylib 读取器。
+        has_magic = raw[offset:offset + 4] == b"RAW "
+        values_offset = offset + 4 if has_magic else offset
+        header_end = values_offset + 152
+        if header_end > total:
+            raise ValueError(f"第 {range_index + 1} 段头部不完整")
 
-    # ── 起始角：直接从 off[24] 读取 2θ_start ────────────────────────────
-    # off[8] 是仪器硬件上限（如96°），不是实际终止角，忽略。
-    # off[24] = 实际 2θ 起始角（SEC33/SEC111/boyuan1 三文件逆向确认）
-    start_2th = struct.unpack_from("<f", raw, 24)[0]
-    end_2th   = round(start_2th + (n_steps - 1) * step, 4)
+        n_steps = struct.unpack_from("<I", raw, values_offset)[0]
+        count_time = struct.unpack_from("<f", raw, values_offset + 4)[0]
+        step = struct.unpack_from("<f", raw, values_offset + 8)[0]
+        scan_mode_code = struct.unpack_from("<I", raw, values_offset + 12)[0]
+        start_2th = struct.unpack_from("<f", raw, values_offset + 20)[0]
+        range_name = _read_name_field(raw, values_offset + 36, 32)
+        ka1_a = struct.unpack_from("<f", raw, values_offset + 68)[0]
+        ka2_a = struct.unpack_from("<f", raw, values_offset + 72)[0]
+        following_range = struct.unpack_from("<I", raw, values_offset + 148)[0]
 
-    # 参数合理性校验
-    if not _valid(start_2th, step, n_steps):
-        raise ValueError(
-            f"参数异常（start={start_2th:.3f}°, step={step:.5f}°, n={n_steps}），"
-            "文件可能损坏或为不受支持的变体。"
-        )
+        if not _valid(start_2th, step, n_steps):
+            raise ValueError(
+                f"第 {range_index + 1} 段参数异常 "
+                f"(start={start_2th:.3f}°, step={step:.5f}°, n={n_steps})"
+            )
 
-    # ── 读取强度数据 ──────────────────────────────────────────────────────
-    data_end = _V1_FILE_HDR + n_steps * 4
-    if data_end > total:
-        raise ValueError(f"数据超出文件边界（期望 {data_end} 字节，实际 {total} 字节）")
+        data_start = header_end
+        data_end = data_start + n_steps * 4
+        if data_end > total:
+            raise ValueError(
+                f"第 {range_index + 1} 段数据超出文件边界"
+                f"（期望结束于 {data_end}，实际 {total} 字节）"
+            )
 
-    counts = list(struct.unpack_from(f"<{n_steps}f", raw, _V1_FILE_HDR))
+        counts = struct.unpack_from(f"<{n_steps}f", raw, data_start)
+        all_x.extend(start_2th + i * step for i in range(n_steps))
+        all_y.extend(counts)
+        item = _range_dict(start_2th, step, n_steps, count_time)
+        item.update({
+            "end": round(start_2th + (n_steps - 1) * step, 4),
+            "scan_mode_code": int(scan_mode_code),
+            "data_offset": int(data_start),
+        })
+        ranges_meta.append(item)
 
-    x = [start_2th + i * step for i in range(n_steps)]
+        if not embedded_name and range_name:
+            embedded_name = range_name
+        if lam1 is None:
+            lam1 = _angstrom_to_nm(ka1_a)
+            lam2 = _angstrom_to_nm(ka2_a)
 
-    # ── 波长换算 Å → nm ───────────────────────────────────────────────────
-    lam1 = _angstrom_to_nm(ka1_A)
-    lam2 = _angstrom_to_nm(ka2_A)
+        range_index += 1
+        offset = data_end
+        if not following_range:
+            break
+        if range_index > 100:
+            raise ValueError("扫描段数量异常（超过 100）")
 
-    sample_name = _stem(file_path)
+    if not all_x:
+        raise ValueError("文件中未找到有效数据点")
 
-    import struct as _struct
-    # off24: 当前 theta 起始位置（°），off28 = off24/2，off16 = flags
-    theta_pos    = _struct.unpack_from("<f", raw, 24)[0]
-    count_time_b = _struct.unpack_from("<f", raw, 28)[0]   # 可能是计数时间
-    flags_u32    = _struct.unpack_from("<I", raw, 16)[0]
+    sample_name = embedded_name
 
     meta = {
         "format":            "Bruker_RAW_v1",
@@ -364,7 +428,7 @@ def load_bruker_raw_v1(file_path: str) -> tuple:
         "date":              None,
         "scan_mode":         "2θ/θ",
         "anode_material":    "Cu" if (lam1 and 0.150 < lam1 < 0.156) else None,
-        "instrument_id":     instrument_id or None,
+        "instrument_id":     None,
         "instrument":        None,
         "instrument_radius": None,
         "condition_file":    None,
@@ -376,17 +440,11 @@ def load_bruker_raw_v1(file_path: str) -> tuple:
         "kbeta_filter":      None,
         "detector":          None,
         "scan_axis":         None,
-        "ranges": [{
-            "start":      round(start_2th, 4),
-            "step":       round(step, 6),
-            "n_steps":    n_steps,
-            "count_time": None,
-            "end":        round(start_2th + (n_steps - 1) * step, 4),
-        }],
+        "ranges":            ranges_meta,
     }
     return (
-        np.array(x, dtype=float),
-        np.array(counts, dtype=float),
+        np.array(all_x, dtype=float),
+        np.array(all_y, dtype=float),
         sample_name,
         meta,
     )
@@ -427,18 +485,24 @@ def load_txt_file(file_path: str) -> tuple:
 #   [0:712]   文件头（712 bytes）
 #     [0:7]   magic b'RAW1.01'
 #     [7]     保留
-#     [156:160] uint32 — 扫描段数（某些版本）
-#     [326:386] char60 — 样品名称
+#     [8:12]  uint32 — 文件状态
+#     [12:16] uint32 — 扫描段数
+#     [326:386] char60 — SAMPLE_ID
 #     [608:612] char4  — 阳极元素 (e.g. b'CU  ')
-#     [612:620] float64 — λKα1 (Å)
-#     [620:628] float64 — λKα2 (Å)
-#     [390:410] char20 — 测量日期
-#   每段 = 段头(304 bytes) + n_steps×float32
+#     [624:632] float64 — λKα1 (Å)
+#     [632:640] float64 — λKα2 (Å)
+#   每段 = 固定段头 + 补充段头 + n_steps×float32
 #   段头:
-#     [0:4]   uint32  — n_steps
-#     [4:8]   float32 — count_time (s/step)
-#     [8:16]  float64 — start_2theta (°)
-#     [16:24] float64 — step_size (°)
+#     [0:4]     uint32  — 固定段头长度（标准值 304）
+#     [4:8]     uint32  — n_steps
+#     [8:16]    float64 — θ 起始角（°）
+#     [16:24]   float64 — 2θ 起始角（°）
+#     [176:184] float64 — step_size（°）
+#     [192:196] float32 — count_time（s/step）
+#     [256:260] uint32  — 补充段头长度
+#
+# 布局依据：xylib 的 bruker_raw.cpp（其 v3 实现引用 Bruker 2002 手册），
+# 并与 GSAS-II 的 G2pwd_BrukerRAW.py 交叉核对。
 # ===========================================================================
 
 _V3_FILE_HDR  = 712
@@ -446,22 +510,7 @@ _V3_RANGE_HDR = 304
 
 
 def load_bruker_raw_v3(file_path: str) -> tuple:
-    """
-    解析 Bruker RAW v3 (RAW1.01) 格式，兼容 PowDLL 导出的 SAG-free 变体。
-
-    标准 Bruker v3 段头字段
-    -----------------------
-    seg[0:4]   uint32  — 段头大小 (=304, 不是 n_steps!)
-    seg[4:8]   uint32  — n_steps
-    seg[8:16]  float64 — start_2theta (°)
-    seg[16:24] float64 — step (°)
-
-    PowDLL SAG-free 变体
-    --------------------
-    同上偏移，但：
-    seg[8:16]  float64 — theta_start (°) → 需 ×2 得到 2θ_start
-    seg[16:24] float64 — step 单位为 millidegrees → 需 ÷1000 得到度
-    """
+    """按 DIFFRACplus 标准布局解析 Bruker RAW v3 (RAW1.01)。"""
     import datetime as _dt
 
     with open(file_path, "rb") as fh:
@@ -471,15 +520,29 @@ def load_bruker_raw_v3(file_path: str) -> tuple:
         raise ValueError("魔术字节不符（期望 RAW1.01）")
 
     total = len(raw)
+    if total < _V3_FILE_HDR:
+        raise ValueError("文件头不完整（Bruker RAW v3 至少需要 712 字节）")
 
     # ── 文件头元数据 ─────────────────────────────────────────────────────
-    # 样品名（标准位置，PowDLL文件通常为空）
-    sample_name = _try_str(raw, [326, 368, 72], 60) or _stem(file_path)
+    embedded_name = _read_name_field(raw, 326, 60)
+    sample_name = embedded_name
 
-    # 日期 + 时间（PowDLL文件头特有字段）
+    file_status_code = struct.unpack_from("<I", raw, 8)[0]
+    file_status = {
+        1: "done",
+        2: "active",
+        3: "aborted",
+        4: "interrupted",
+    }.get(file_status_code, "unknown")
+    n_ranges = struct.unpack_from("<I", raw, 12)[0]
+    if not (1 <= n_ranges <= 100):
+        raise ValueError(f"扫描段数量异常：{n_ranges}")
+
     date_str = _read_str(raw, 16, 10)   # "03/28/25" 或 "MM/DD/YY"
     time_str = _read_str(raw, 26, 10)   # "02:04:18"
-    operator = _read_str(raw, 36, 28)   # 操作员/用户名
+    operator = _read_str(raw, 36, 72)
+    site = _read_str(raw, 108, 218)
+    comment = _read_str(raw, 386, 160)
 
     # 整合日期时间
     meas_date = None
@@ -492,107 +555,69 @@ def load_bruker_raw_v3(file_path: str) -> tuple:
                 meas_date += f" {time_str.strip()}"
         except ValueError:
             meas_date = f"{date_str} {time_str}".strip()
-    # 标准 v3 的日期字段
-    if not meas_date:
-        meas_date = _read_str(raw, 390, 20) or None
-
     # 靶材 + 波长（标准 v3 位置）
     anode = _read_str(raw, 608, 4) or None
-    lam1  = _angstrom_to_nm(_read_f64(raw, 624))   # 实测位置 624/632
+    lam1  = _angstrom_to_nm(_read_f64(raw, 624))
     lam2  = _angstrom_to_nm(_read_f64(raw, 632))
-    if lam1 is None:                                 # 备用标准位置
-        lam1 = _angstrom_to_nm(_read_f64(raw, 612))
-        lam2 = _angstrom_to_nm(_read_f64(raw, 620))
-
-    # ── 段数量 ──────────────────────────────────────────────────────────
-    n_ranges = _v3_n_ranges(raw, total)
+    measurement_time = _read_f32(raw, 664)
 
     # ── 解析各段 ────────────────────────────────────────────────────────
     offset = _V3_FILE_HDR
     all_x, all_y, ranges_meta = [], [], []
-    raw_variants = set()
-    supplemental_points_total = 0
     last_data_end = offset
 
     for i in range(n_ranges):
         if offset + _V3_RANGE_HDR > total:
-            break
+            raise ValueError(f"第 {i + 1} 段头部不完整")
 
-        # seg[0:4] = 段头大小(304)，seg[4:8] = n_steps（注意：不是 seg[0]）
         range_header_size = struct.unpack_from("<I", raw, offset)[0]
-        if not (24 <= range_header_size <= 4096 and offset + range_header_size <= total):
-            range_header_size = _V3_RANGE_HDR
-        n_steps    = struct.unpack_from("<I", raw, offset + 4)[0]
-        count_time = struct.unpack_from("<f", raw, offset + 4 + 4)[0]  # offset+8 as f32
-        start      = struct.unpack_from("<d", raw, offset + 8)[0]
-        step       = struct.unpack_from("<d", raw, offset + 16)[0]
-        raw_start  = start
-        raw_step   = step
-        raw_variant = "standard_2theta_degree"
+        # xylib 按 Bruker 2002 格式手册要求该值必须为 304。这里同样
+        # 使用严格门槛，避免错位后仍拼出一条“看起来合理”的曲线。
+        if range_header_size != _V3_RANGE_HDR:
+            raise ValueError(
+                f"第 {i + 1} 段头长度异常：{range_header_size}"
+            )
 
-        # ── 自动检测 PowDLL SAG-free 变体 ──────────────────────────────
-        # 特征：step > 1°（实际是 millidegrees），start < 30°（实际是 theta）
-        if step > 1.0 and 0.001 < step / 1000.0 < 1.0:
-            step  = step / 1000.0      # millidegrees → degrees
-            start = start * 2.0        # theta → 2θ
-            raw_variant = "theta_mdeg"
+        n_steps = struct.unpack_from("<I", raw, offset + 4)[0]
+        start_theta = struct.unpack_from("<d", raw, offset + 8)[0]
+        start = struct.unpack_from("<d", raw, offset + 16)[0]
+        step = struct.unpack_from("<d", raw, offset + 176)[0]
+        count_time = struct.unpack_from("<f", raw, offset + 192)[0]
+        generator_voltage = struct.unpack_from("<I", raw, offset + 224)[0]
+        generator_current = struct.unpack_from("<I", raw, offset + 228)[0]
+        used_wavelength = _angstrom_to_nm(_read_f64(raw, offset + 240))
+        supplemental_header_size = struct.unpack_from("<I", raw, offset + 256)[0]
 
-        # 参数合理性校验；失败时尝试备用偏移
         if not _valid(start, step, n_steps):
-            start, step, n_steps, count_time = _v3_alt_offsets(raw, offset)
-            raw_start = start
-            raw_step = step
-            raw_variant = "alternate_offsets"
-            if not _valid(start, step, n_steps):
-                raise ValueError(
-                    f"第 {i+1} 段参数异常 "
-                    f"(start={start:.3f}°, step={step:.5f}°, n={n_steps})。\n"
-                    "文件可能损坏，或为不受支持的仪器子版本。"
-                )
+            raise ValueError(
+                f"第 {i + 1} 段参数异常 "
+                f"(start={start:.3f}°, step={step:.5f}°, n={n_steps})"
+            )
+        if supplemental_header_size > total:
+            raise ValueError(
+                f"第 {i + 1} 段补充头长度异常：{supplemental_header_size}"
+            )
 
-        data_start = offset + range_header_size
+        data_start = offset + range_header_size + supplemental_header_size
         data_end   = data_start + n_steps * 4
         if data_end > total:
             raise ValueError(f"第 {i+1} 段数据超出文件边界（文件可能被截断）")
 
-        counts = list(struct.unpack_from(f"<{n_steps}f", raw, data_start))
-        supplemental_unit_size = struct.unpack_from("<I", raw, offset + 252)[0]
-        supplemental_bytes = struct.unpack_from("<I", raw, offset + 256)[0]
-        supplemental_counts = []
-        if (
-            supplemental_unit_size == 4
-            and supplemental_bytes > 0
-            and supplemental_bytes % 4 == 0
-            and supplemental_bytes <= 4096
-            and data_end + supplemental_bytes <= total
-        ):
-            extra_n = supplemental_bytes // 4
-            candidate = list(struct.unpack_from(f"<{extra_n}f", raw, data_end))
-            if all(np.isfinite(v) and v >= 0 for v in candidate):
-                supplemental_counts = candidate
-
-        if supplemental_counts:
-            counts.extend(supplemental_counts)
-            data_end += len(supplemental_counts) * 4
-            supplemental_points_total += len(supplemental_counts)
-
-        total_steps = len(counts)
-        all_x.extend(start + j * step for j in range(total_steps))
+        counts = struct.unpack_from(f"<{n_steps}f", raw, data_start)
+        all_x.extend(start + j * step for j in range(n_steps))
         all_y.extend(counts)
-        range_meta = _range_dict(start, step, total_steps, count_time)
+        range_meta = _range_dict(start, step, n_steps, count_time)
         range_meta.update({
-            "declared_n_steps": int(n_steps),
-            "supplemental_points": int(len(supplemental_counts)),
-            "supplemental_unit_size": int(supplemental_unit_size),
-            "supplemental_bytes": int(supplemental_bytes if supplemental_counts else 0),
-            "raw_variant": raw_variant,
+            "end": round(start + (n_steps - 1) * step, 4),
+            "start_theta": float(start_theta),
             "range_header_size": int(range_header_size),
-            "raw_start_field": float(raw_start),
-            "raw_step_field": float(raw_step),
+            "supplemental_header_size": int(supplemental_header_size),
             "data_offset": int(data_start),
+            "generator_voltage": int(generator_voltage),
+            "generator_current": int(generator_current),
+            "used_wavelength": used_wavelength,
         })
         ranges_meta.append(range_meta)
-        raw_variants.add(raw_variant)
         last_data_end = data_end
         offset = data_end
 
@@ -608,6 +633,11 @@ def load_bruker_raw_v3(file_path: str) -> tuple:
         "scan_mode":         "2θ/θ",
         "anode_material":    anode,
         "operator":          operator or None,
+        "site":              site or None,
+        "comment":           comment or None,
+        "file_status":       file_status,
+        "file_status_code":  int(file_status_code),
+        "measurement_time":  measurement_time,
         "instrument":        None,
         "instrument_radius": None,
         "condition_file":    None,
@@ -620,106 +650,233 @@ def load_bruker_raw_v3(file_path: str) -> tuple:
         "detector":          None,
         "scan_axis":         None,
         "instrument_id":     None,
-        "raw_variant":       "+".join(sorted(raw_variants)) if raw_variants else None,
-        "supplemental_points": int(supplemental_points_total),
         "trailing_bytes":    max(0, total - last_data_end),
         "ranges":            ranges_meta,
     }
     return np.array(all_x), np.array(all_y), sample_name, meta
 
 
-def _v3_n_ranges(raw: bytes, total: int) -> int:
-    for off, size in [(156, 4), (8, 4), (7, 1)]:
-        if off + size <= _V3_FILE_HDR:
-            val = raw[off] if size == 1 else struct.unpack_from("<I", raw, off)[0]
-            if 1 <= val <= 50:
-                return int(val)
-    # 按文件大小估算
-    return min(max(1, (total - _V3_FILE_HDR) // (_V3_RANGE_HDR + 4000)), 10)
-
-
-def _v3_alt_offsets(raw: bytes, base: int) -> tuple:
-    """备用字段偏移（少数仪器子版本）。"""
-    try:
-        n = struct.unpack_from("<I", raw, base)[0]
-        s = struct.unpack_from("<d", raw, base + 12)[0]
-        w = struct.unpack_from("<d", raw, base + 24)[0]
-        ct = struct.unpack_from("<f", raw, base + 4)[0]
-        return s, w, n, ct
-    except Exception:
-        return 0.0, 0.0, 0, 0.0
-
-
 # ===========================================================================
 # Bruker RAW v4  (RAW4.00)
 # ===========================================================================
 #
-# 块结构: [4 bytes type][4 bytes length][content]
-# 关键块: b'FILE' — 样品信息，b'HEAD' — 仪器信息，b'MEAS' — 测量数据
+# 文件头长度为 61 字节，之后是小端序数值类型的变长分段。全局分段类型
+# 10/30/60 分别表示 VarInfo、X 射线源和驱动器信息；类型 0/160 开始
+# 一个测量范围。这里按 xylib 的结构遍历，并用 GSAS-II 的 Detector Scan
+# 支持与字段位置进行交叉验证。
 # ===========================================================================
 
+_V4_FILE_HDR = 61
+_V4_RANGE_BASE_HDR = 160
+_V4_SUPPORTED_SCAN_TYPES = {
+    "Locked Coupled",
+    "Unlocked Coupled",
+    "Detector Scan",
+}
+
 def load_bruker_raw_v4(file_path: str) -> tuple:
+    """按分段结构解析 Bruker RAW v4 (RAW4.00)。"""
     with open(file_path, "rb") as fh:
         raw = fh.read()
 
     if raw[:7] != b"RAW4.00":
         raise ValueError("魔术字节不符（期望 RAW4.00）")
 
-    sample_name = _stem(file_path)
-    date = anode = lam1 = lam2 = None
+    total = len(raw)
+    if total < _V4_FILE_HDR:
+        raise ValueError("文件头不完整（Bruker RAW v4 至少需要 61 字节）")
+
+    date_str = _read_str(raw, 12, 12)
+    time_str = _read_str(raw, 24, 10)
+    date = " ".join(part for part in (date_str, time_str) if part) or None
+    anode = None
+    lam1 = lam2 = None
+    var_info: dict[str, str] = {}
     all_x, all_y, ranges_meta = [], [], []
+    skipped_scan_types: list[str] = []
 
-    offset = 8
-    total  = len(raw)
+    offset = _V4_FILE_HDR
+    range_index = 0
 
-    while offset + 8 <= total:
-        btype = raw[offset:offset + 4]
-        blen  = struct.unpack_from("<I", raw, offset + 4)[0]
-        cs    = offset + 8
-        ce    = cs + blen
-        if ce > total:
+    # 全局元数据分段。类型 0/160 本身是范围头的第一个字段，不能跳过。
+    while offset + 4 <= total:
+        segment_type = struct.unpack_from("<I", raw, offset)[0]
+        if segment_type in (0, 160):
             break
-        c = raw[cs:ce]
+        if offset + 8 > total:
+            raise ValueError("RAW v4 全局分段头部不完整")
+        segment_len = struct.unpack_from("<I", raw, offset + 4)[0]
+        _validate_segment_bounds(
+            total, offset, segment_len, "RAW v4 全局分段"
+        )
 
-        if btype == b"FILE":
-            sample_name = _read_str(c, 0, 72) or sample_name
-            date        = _read_str(c, 72, 20) or None
+        if segment_type == 10:
+            if segment_len < 36:
+                raise ValueError(f"RAW v4 VarInfo 分段过短：{segment_len}")
+            tag_name = _read_str(raw, offset + 12, 24)
+            tag_value = _read_str(raw, offset + 36, segment_len - 36)
+            if tag_name:
+                var_info[tag_name] = tag_value
+        elif segment_type == 30:
+            if segment_len < 120:
+                raise ValueError(f"RAW v4 X 射线源分段过短：{segment_len}")
+            lam1 = _angstrom_to_nm(_read_f64(raw, offset + 80))
+            lam2 = _angstrom_to_nm(_read_f64(raw, offset + 88))
+            anode = _read_str(raw, offset + 116, 4) or None
 
-        elif btype == b"HEAD":
-            anode  = _read_str(c, 0, 4) or None
-            lam1   = _angstrom_to_nm(_read_f64(c, 4))
-            lam2   = _angstrom_to_nm(_read_f64(c, 12))
+        offset += segment_len
 
-        elif btype == b"MEAS":
-            try:
-                n   = struct.unpack_from("<I", c, 0)[0]
-                ct  = struct.unpack_from("<f", c, 4)[0]
-                s   = struct.unpack_from("<d", c, 8)[0]
-                w   = struct.unpack_from("<d", c, 16)[0]
-                if _valid(s, w, n):
-                    counts = list(struct.unpack_from(f"<{n}f", c, 24))
-                    all_x.extend(s + j * w for j in range(n))
-                    all_y.extend(counts)
-                    ranges_meta.append(_range_dict(s, w, n, ct))
-            except struct.error:
-                pass
+    while offset + 4 <= total:
+        range_type = struct.unpack_from("<I", raw, offset)[0]
+        if range_type not in (0, 160):
+            raise ValueError(
+                f"第 {range_index + 1} 段类型异常：{range_type}"
+            )
+        if offset + _V4_RANGE_BASE_HDR > total:
+            raise ValueError(f"第 {range_index + 1} 段基础头部不完整")
 
-        offset = ce
+        scan_type = _read_str(raw, offset + 32, 24)
+        start = struct.unpack_from("<d", raw, offset + 72)[0]
+        step = struct.unpack_from("<d", raw, offset + 80)[0]
+        n_steps = struct.unpack_from("<I", raw, offset + 88)[0]
+        count_time = struct.unpack_from("<f", raw, offset + 92)[0]
+        generator_voltage = struct.unpack_from("<f", raw, offset + 100)[0]
+        generator_current = struct.unpack_from("<f", raw, offset + 104)[0]
+        used_wavelength = _angstrom_to_nm(_read_f64(raw, offset + 112))
+        datum_size = struct.unpack_from("<I", raw, offset + 136)[0]
+        extra_headers_size = struct.unpack_from("<I", raw, offset + 140)[0]
+
+        if not _valid(start, step, n_steps):
+            raise ValueError(
+                f"第 {range_index + 1} 段参数异常 "
+                f"(start={start:.3f}°, step={step:.5f}°, n={n_steps})"
+            )
+        if not (4 <= datum_size <= 4096):
+            raise ValueError(
+                f"第 {range_index + 1} 段单点记录长度异常：{datum_size}"
+            )
+
+        extra_start = offset + _V4_RANGE_BASE_HDR
+        data_start = extra_start + extra_headers_size
+        if data_start > total:
+            raise ValueError(f"第 {range_index + 1} 段扩展头部超出文件边界")
+
+        axes = _parse_v4_range_segments(
+            raw,
+            extra_start,
+            extra_headers_size,
+            range_index=range_index,
+        )
+        data_end = data_start + n_steps * datum_size
+        if data_end > total:
+            raise ValueError(f"第 {range_index + 1} 段数据超出文件边界")
+
+        if scan_type in _V4_SUPPORTED_SCAN_TYPES:
+            if datum_size == 4:
+                counts = np.frombuffer(
+                    raw, dtype="<f4", count=n_steps, offset=data_start
+                ).astype(float)
+            else:
+                # datum_size 可包含强度之外的逐点变量；强度始终是每条记录
+                # 的第一个 float32。按声明的记录长度跨步，避免读入附加值。
+                counts = np.ndarray(
+                    shape=(n_steps,),
+                    dtype="<f4",
+                    buffer=raw,
+                    offset=data_start,
+                    strides=(datum_size,),
+                ).astype(float)
+
+            all_x.extend(start + j * step for j in range(n_steps))
+            all_y.extend(counts.tolist())
+            item = _range_dict(start, step, n_steps, count_time)
+            item.update({
+                "end": round(start + (n_steps - 1) * step, 4),
+                "scan_type": scan_type,
+                "range_type": int(range_type),
+                "datum_size": int(datum_size),
+                "extra_headers_size": int(extra_headers_size),
+                "data_offset": int(data_start),
+                "generator_voltage": float(generator_voltage),
+                "generator_current": float(generator_current),
+                "used_wavelength": used_wavelength,
+                "axes": axes,
+            })
+            ranges_meta.append(item)
+        else:
+            skipped_scan_types.append(scan_type or "<empty>")
+
+        range_index += 1
+        offset = data_end
 
     if not all_x:
-        raise ValueError("Bruker RAW v4 文件中未找到有效测量数据（MEAS 块）")
+        detail = ", ".join(skipped_scan_types)
+        if detail:
+            raise ValueError(f"Bruker RAW v4 中没有受支持的扫描类型：{detail}")
+        raise ValueError("Bruker RAW v4 文件中未找到有效测量范围")
+
+    sample_name = _v4_sample_name(var_info)
 
     meta = {
-        "format":         "Bruker_RAW_v4",
-        "sample_name":    sample_name,
-        "wavelength_Ka1": lam1,
-        "wavelength_Ka2": lam2,
-        "date":           date,
-        "scan_mode":      None,
-        "anode_material": anode,
-        "ranges":         ranges_meta,
+        "format":              "Bruker_RAW_v4",
+        "sample_name":         sample_name,
+        "wavelength_Ka1":      lam1,
+        "wavelength_Ka2":      lam2,
+        "date":                date,
+        "scan_mode":           ranges_meta[0].get("scan_type"),
+        "anode_material":      anode,
+        "var_info":            var_info,
+        "skipped_scan_types":  skipped_scan_types,
+        "ranges":              ranges_meta,
     }
     return np.array(all_x), np.array(all_y), sample_name, meta
+
+
+def _validate_segment_bounds(total: int, offset: int, length: int, label: str) -> None:
+    if length < 8:
+        raise ValueError(f"{label}长度异常：{length}")
+    if offset + length > total:
+        raise ValueError(f"{label}超出文件边界")
+
+
+def _parse_v4_range_segments(
+    raw: bytes,
+    offset: int,
+    total_size: int,
+    *,
+    range_index: int,
+) -> dict[str, float]:
+    """读取一个 RAW v4 范围的扩展段，并返回已命名轴的起始位置。"""
+    end = offset + total_size
+    if end > len(raw):
+        raise ValueError(f"第 {range_index + 1} 段扩展头部超出文件边界")
+
+    axes: dict[str, float] = {}
+    while offset < end:
+        if offset + 8 > end:
+            raise ValueError(f"第 {range_index + 1} 段扩展分段头部不完整")
+        segment_type, segment_len = struct.unpack_from("<II", raw, offset)
+        if segment_len < 8 or offset + segment_len > end:
+            raise ValueError(
+                f"第 {range_index + 1} 段扩展分段长度异常：{segment_len}"
+            )
+        if segment_type == 50 and segment_len >= 64:
+            axis_name = _read_str(raw, offset + 12, 24)
+            axis_start = _read_f64(raw, offset + 56)
+            if axis_name and axis_start is not None:
+                axes[axis_name] = float(axis_start)
+        offset += segment_len
+    return axes
+
+
+def _v4_sample_name(var_info: dict[str, str]) -> str:
+    """只接受明确的样品标签，不把任意可打印 VarInfo 当作样品名。"""
+    accepted = {"SAMPLEID", "SAMPLENAME", "SAMPLE"}
+    for tag, value in var_info.items():
+        normalized = "".join(ch for ch in tag.upper() if ch.isalnum())
+        if normalized in accepted and value and value.isprintable():
+            return value
+    return ""
 
 
 # ===========================================================================
@@ -728,7 +885,7 @@ def load_bruker_raw_v4(file_path: str) -> tuple:
 
 def load_rigaku_raw(file_path: str) -> tuple:
     """解析 Rigaku ASCII .raw 格式（注释行以 '*' 开头）。"""
-    sample_name = _stem(file_path)
+    sample_name = ""
     date = anode = lam1 = None
     start_angle = step_size = None
     x_vals, y_vals = [], []
@@ -809,18 +966,16 @@ def _stem(file_path: str) -> str:
 
 def _read_str(data: bytes, offset: int, length: int) -> str:
     try:
-        return data[offset:offset + length].decode("latin-1").rstrip("\x00").strip()
+        field = data[offset:offset + length].split(b"\x00", 1)[0]
+        return field.decode("latin-1").strip()
     except Exception:
         return ""
 
 
-def _try_str(data: bytes, offsets: list, length: int) -> str:
-    """按偏移列表依次尝试，返回第一个非空、可打印的字符串。"""
-    for off in offsets:
-        s = _read_str(data, off, length)
-        if s and len(s) >= 2 and s.isprintable():
-            return s
-    return ""
+def _read_name_field(data: bytes, offset: int, length: int) -> str:
+    """读取明确的名称字段；含控制字符时视为无效而回退文件名。"""
+    value = _read_str(data, offset, length)
+    return value if value and value.isprintable() else ""
 
 
 def _read_f64(data: bytes, offset: int):
@@ -828,6 +983,14 @@ def _read_f64(data: bytes, offset: int):
         v = struct.unpack_from("<d", data, offset)[0]
         return v if (v == v) and abs(v) < 1e15 else None  # NaN/Inf 过滤
     except Exception:
+        return None
+
+
+def _read_f32(data: bytes, offset: int):
+    try:
+        value = struct.unpack_from("<f", data, offset)[0]
+        return value if np.isfinite(value) else None
+    except (struct.error, TypeError):
         return None
 
 

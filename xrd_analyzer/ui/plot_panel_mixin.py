@@ -9,6 +9,7 @@ mouse interaction model.
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -2102,6 +2103,7 @@ class PlotPanelMixin:
         if chart is None:
             return
         chart.clear()
+        self._fit_quality_history_point_items = []
         history = [
             item for item in list(getattr(self, "fit_quality_history", []))
             if np.isfinite(float(item.get("rfit_percent", np.nan)))
@@ -2116,15 +2118,19 @@ class PlotPanelMixin:
         for mode, color, symbol in (("fast", "#2563eb", "o"), ("fine", "#16a34a", "d")):
             mask = np.asarray([str(item.get("mode", "fine")) == mode for item in history], dtype=bool)
             if np.any(mask):
-                chart.plot(
-                    x_values[mask],
-                    y_values[mask],
-                    pen=None,
+                point_item = pg.ScatterPlotItem(
+                    x=x_values[mask],
+                    y=y_values[mask],
                     symbol=symbol,
-                    symbolSize=7,
-                    symbolPen=pg.mkPen(color, width=1),
-                    symbolBrush=pg.mkBrush(color),
+                    size=7,
+                    pen=pg.mkPen(color, width=1),
+                    brush=pg.mkBrush(color),
+                    hoverable=True,
+                    hoverSize=13,
+                    tip=lambda x, y, data: f"{float(y):.4f}%",
                 )
+                chart.addItem(point_item)
+                self._fit_quality_history_point_items.append(point_item)
 
         x_padding = max(0.4, (float(x_values[-1]) - float(x_values[0])) * 0.04)
         chart.setXRange(float(x_values[0]) - x_padding, float(x_values[-1]) + x_padding, padding=0)
@@ -3240,7 +3246,11 @@ class PlotPanelMixin:
         )
         if not path:
             return
-        canvas.grab().save(path)
+        started = time.monotonic()
+        saved = canvas.grab().save(path)
+        record = getattr(self, "_record_export_telemetry", None)
+        if record is not None:
+            record(path, started, None if saved else OSError("image not written"))
 
     def _safe_draw_idle(self):
         if getattr(self, "_suspend_plot_updates", False):
@@ -3277,6 +3287,7 @@ class PlotPanelMixin:
 
     def _ensure_peak_placement_guide(self, plot: pg.PlotWidget):
         guide = getattr(self, "_peak_placement_guides", {}).get(plot)
+        created = guide is None
         if guide is None:
             guide = pg.InfiniteLine(
                 angle=90,
@@ -3294,6 +3305,11 @@ class PlotPanelMixin:
             view_box.addItem(guide, ignoreBounds=True)
         low, high = self._peak_placement_bounds(plot)
         guide.setBounds((float(low), float(high)))
+        # InfiniteLine is visible by default and starts at x=0, which made a
+        # blue dashed line flash against the left axis during window startup.
+        # It must remain hidden until add-peak mode explicitly shows it.
+        if created:
+            guide.hide()
         return guide
 
     def _restore_peak_placement_guide(self, plot: pg.PlotWidget) -> None:

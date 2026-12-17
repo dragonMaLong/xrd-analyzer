@@ -168,6 +168,9 @@ class LCurveMixin:
 
     def show_l_curve_popup(self, x_data, y_data, alphas, best_idx):
         """在独立窗口中显示 L-Curve，并提供一键应用推荐 α 的按钮。"""
+        record = getattr(self, "_record_telemetry", None)
+        if record is not None:
+            record("feature_view", feature="l_curve", surface="plot")
         top = QDialog(self)
         top.setWindowTitle("L-Curve 分析结果")
         top.resize(700, 550)

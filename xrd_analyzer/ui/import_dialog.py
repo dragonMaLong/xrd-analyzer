@@ -5,12 +5,32 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import subprocess
+import sys
 from typing import Iterable
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+from .import_picker import ImportFilePicker
+from .native_import_picker import ImportSelection, choose_import_files
+
+SUPPORTED_SUFFIXES = (".txt", ".raw", ".xrdproj")
 
 
-SUPPORTED_SUFFIXES = {".txt", ".raw", ".xrdproj"}
+def reveal_file(path: str | Path, parent=None) -> None:
+    file = Path(path).resolve()
+    if not file.is_file():
+        QtWidgets.QMessageBox.warning(parent, "找不到文件", str(file))
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer.exe", f"/select,{file}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(file)])
+        elif not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(file.parent))):
+            raise OSError(str(file.parent))
+    except OSError as exc:
+        QtWidgets.QMessageBox.warning(parent, "无法打开文件夹", str(exc))
 
 
 class XRDFileImportDialog(QtWidgets.QDialog):
@@ -37,8 +57,8 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         self.folder_edit.returnPressed.connect(self._set_directory_from_edit)
 
         browse_button = QtWidgets.QToolButton()
-        browse_button.setText("...")
-        browse_button.setToolTip("选择文件夹")
+        browse_button.setText("选择文件夹")
+        browse_button.setToolTip("浏览支持的文件，添加选中文件或选择文件夹")
         browse_button.clicked.connect(self._browse_directory)
 
         refresh_button = QtWidgets.QToolButton()
@@ -99,10 +119,10 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         selected_layout.addWidget(selected_box, 1)
         selected_layout.addLayout(order_layout)
 
-        picker_layout = QtWidgets.QHBoxLayout()
-        picker_layout.addWidget(available_box, 1)
-        picker_layout.addLayout(move_layout)
-        picker_layout.addWidget(selected_panel, 1)
+        self.picker_layout = QtWidgets.QHBoxLayout()
+        self.picker_layout.addWidget(available_box, 1)
+        self.picker_layout.addLayout(move_layout)
+        self.picker_layout.addWidget(selected_panel, 1)
 
         self.count_label = QtWidgets.QLabel("")
         self.import_button = QtWidgets.QPushButton("导入")
@@ -120,16 +140,27 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         main_layout.setSpacing(10)
         main_layout.addLayout(folder_layout)
         main_layout.addLayout(search_layout)
-        main_layout.addLayout(picker_layout, 1)
+        main_layout.addLayout(self.picker_layout, 1)
         main_layout.addLayout(bottom_layout)
 
         for table in (self.available_table, self.selected_table):
             table.itemSelectionChanged.connect(self._update_buttons)
+            table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            table.customContextMenuRequested.connect(lambda pos, t=table: self._file_menu(t, pos))
 
         self._scan_directory()
 
     def selected_paths(self) -> list[str]:
         return [str(path) for path in self._selected_paths]
+
+    def _file_menu(self, table: QtWidgets.QTableWidget, pos: QtCore.QPoint) -> None:
+        item = table.itemAt(pos)
+        if item is None:
+            return
+        menu = QtWidgets.QMenu(table)
+        show_file = menu.addAction("在文件夹中显示")
+        if menu.exec_(table.viewport().mapToGlobal(pos)) is show_file:
+            reveal_file(item.data(QtCore.Qt.UserRole), self)
 
     def available_sort(self) -> tuple[int, QtCore.Qt.SortOrder]:
         return (self._available_sort_column, self._available_sort_order)
@@ -154,7 +185,10 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         table.verticalHeader().setVisible(False)
         table.verticalHeader().setDefaultSectionSize(26)
         table.horizontalHeader().setStretchLastSection(False)
-        table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        table.horizontalHeader().setResizeContentsPrecision(-1)
+        table.setWordWrap(False)
+        table.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
@@ -168,11 +202,34 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         return button
 
     def _browse_directory(self) -> None:
-        path = QtWidgets.QFileDialog.getExistingDirectory(self, "选择文件夹", str(self.current_directory))
-        if path:
-            self.current_directory = Path(path)
-            self.folder_edit.setText(str(self.current_directory))
-            self._scan_directory()
+        if sys.platform == "win32":
+            try:
+                selection = choose_import_files(int(self.winId()), self.current_directory, SUPPORTED_SUFFIXES)
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "无法打开文件选择窗口", str(exc))
+                return
+            if selection is None:
+                return
+        else:
+            picker = ImportFilePicker(self, self.current_directory, suffixes=SUPPORTED_SUFFIXES)
+            if picker.exec_() != QtWidgets.QDialog.Accepted:
+                return
+            if picker.chosen_directory is not None:
+                selection = ImportSelection(picker.chosen_directory)
+            else:
+                selection = ImportSelection(Path(picker.directory().absolutePath()), tuple(map(Path, picker.selectedFiles())))
+        paths = [p for p in selection.files if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES]
+        if len(paths) != len(selection.files):
+            rejected = [str(p) for p in selection.files if p not in paths]
+            QtWidgets.QMessageBox.warning(self, "部分文件未添加", "\n".join(rejected))
+        if self.current_directory != selection.directory:
+            self.search_edit.clear()
+        self.current_directory = selection.directory
+        self._add_to_selected(paths)
+        self._scan_directory()
+        if paths:
+            self.selected_table.scrollToBottom()
+            self.selected_table.setFocus()
 
     def _set_directory_from_edit(self) -> None:
         path = Path(self.folder_edit.text().strip())
@@ -180,6 +237,8 @@ class XRDFileImportDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "文件夹不存在", str(path))
             self.folder_edit.setText(str(self.current_directory))
             return
+        if self.current_directory != path:
+            self.search_edit.clear()
         self.current_directory = path
         self._scan_directory()
 
@@ -200,12 +259,25 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         self._available_paths = sorted(files, key=lambda p: p.name.lower())
         self._populate_tables()
 
+    def _fit_file_panels(self) -> None:
+        # Let the pane with the longer names use more of the dialog. On a small
+        # screen the columns keep their measured width and can scroll sideways.
+        widths = [max(300, table.horizontalHeader().length() + 40)
+                  for table in (self.available_table, self.selected_table)]
+        self.picker_layout.setStretch(0, widths[0])
+        self.picker_layout.setStretch(2, widths[1])
+        screen = self.screen()
+        if screen is not None:
+            wanted = min(sum(widths) + 88, screen.availableGeometry().width() - 24)
+            if self.width() < wanted:
+                self.resize(wanted, self.height())
+
     def _populate_tables(self) -> None:
         query = self.search_edit.text().strip().lower()
         available = [p for p in self._available_paths if query in p.name.lower()]
         self._fill_table(self.available_table, available)
         self._fill_table(self.selected_table, self._selected_paths)
-        self.count_label.setText(f"可导入 {len(available)} 个，待导入 {len(self._selected_paths)} 个")
+        self._fit_file_panels()
         self._update_buttons()
 
     def _fill_table(self, table: QtWidgets.QTableWidget, paths: list[Path]) -> None:
@@ -218,6 +290,8 @@ class XRDFileImportDialog(QtWidgets.QDialog):
             for column, value in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(value)
                 item.setData(QtCore.Qt.UserRole, str(path))
+                if column == 0:
+                    item.setToolTip(str(path))
                 if column in {1, 3}:
                     item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 table.setItem(row, column, item)
@@ -290,16 +364,13 @@ class XRDFileImportDialog(QtWidgets.QDialog):
             return
         remove = {self._path_key(path) for path in paths}
         self._selected_paths = [path for path in self._selected_paths if self._path_key(path) not in remove]
-        existing = {self._path_key(path) for path in self._available_paths}
-        for path in paths:
-            if path.exists() and self._path_key(path) not in existing:
-                self._available_paths.append(path)
-                existing.add(self._path_key(path))
-        self._available_paths.sort(key=lambda p: p.name.lower())
-        self._populate_tables()
+        self._scan_directory()
 
     def _move_all_to_right(self) -> None:
-        self._add_to_selected(list(self._available_paths))
+        self._add_to_selected([
+            Path(self.available_table.item(row, 0).data(QtCore.Qt.UserRole))
+            for row in range(self.available_table.rowCount())
+        ])
 
     def _move_all_to_left(self) -> None:
         self._remove_from_selected(list(self._selected_paths))
@@ -329,7 +400,7 @@ class XRDFileImportDialog(QtWidgets.QDialog):
         has_selected_selection = bool(self.selected_table.selectionModel().selectedRows())
         self.to_right_button.setEnabled(has_available_selection)
         self.to_left_button.setEnabled(has_selected_selection)
-        self.all_right_button.setEnabled(bool(self._available_paths))
+        self.all_right_button.setEnabled(bool(self.available_table.rowCount()))
         self.all_left_button.setEnabled(bool(self._selected_paths))
         self.move_up_button.setEnabled(has_selected_selection and min(self._selected_rows(self.selected_table), default=0) > 0)
         self.move_down_button.setEnabled(
@@ -337,7 +408,7 @@ class XRDFileImportDialog(QtWidgets.QDialog):
             and max(self._selected_rows(self.selected_table), default=-1) < len(self._selected_paths) - 1
         )
         self.import_button.setEnabled(bool(self._selected_paths))
-        self.count_label.setText(f"可导入 {len(self._available_paths)} 个，待导入 {len(self._selected_paths)} 个")
+        self.count_label.setText(f"可导入 {self.available_table.rowCount()} 个，待导入 {len(self._selected_paths)} 个")
 
     @staticmethod
     def _selected_rows(table: QtWidgets.QTableWidget) -> list[int]:
