@@ -10,7 +10,7 @@
     "https://gitee.com/dragonMalong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe.part2"
   ],
   "download_url": "https://github.com/dragonMaLong/xrd-analyzer/releases/download/v2.1.1/XRD-Analyzer.exe",
-  "sha256": "c3fc6bb6e3899bab6aca32a2c311d3acdcd226dd7318cd1c2b45c2d736730684",
+  "sha256": "68380ec7f7d3bf769b6d06b695788c452323a00125bfde8387abbc403a13d144",
   "published_at": "2026-12-17",
   "release_notes": "解决了若干bug"
 }
